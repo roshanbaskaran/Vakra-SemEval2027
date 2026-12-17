@@ -27,6 +27,7 @@ Benchmark runner examples:
 """
 import json
 import logging
+import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -237,6 +238,32 @@ INITIAL DATA:
 
         return None
 
+    def _select_tools(self, input: Union[str, List[Message]], additional_instructions: str = None) -> list:
+        """Tools shown to the model for this input: the shortlist, or self._tools itself when not shortlisting.
+
+        A hook for subclasses (Team 9's Subtask 4 agent filters by rule here); behaviour is upstream's.
+        """
+        if not self._shortlister:
+            return self._tools
+        if isinstance(input, str):
+            query = input
+        else:
+            query = next((m.content for m in reversed(input) if m.role == "user"), "")
+        return self._shortlister.shortlist(query, self._tools)
+
+    def _input_messages(self, input: Union[str, List[Message]], additional_instructions: str = None) -> list:
+        """LangChain messages for the input. As upstream, the rule is only delivered for message-list input.
+
+        A hook for subclasses (Team 9's Subtask 4 agent also delivers it for plain-string input).
+        """
+        if isinstance(input, str):
+            return [HumanMessage(content=input)]
+        lc_messages = []
+        if additional_instructions and additional_instructions not in ["", " "]:
+            lc_messages.append(self._build_policy_guidance(additional_instructions=additional_instructions))
+        lc_messages.extend(self._messages_to_langchain(input))
+        return lc_messages
+
     async def run(
         self,
         input: Union[str, List[Message]],
@@ -249,21 +276,13 @@ INITIAL DATA:
         logger.debug("run: starting agent run, query_preview=%.200s", query_preview)
 
         # Determine active tools (shortlisted or full set)
-        if self._shortlister:
-            if isinstance(input, str):
-                query = input
-            else:
-                query = next(
-                    (m.content for m in reversed(input) if m.role == "user"),
-                    "",
-                )
-            active_tools = self._shortlister.shortlist(query, self._tools)
-            logger.debug("run: shortlisted to %d tools: %s", len(active_tools), [t.name for t in active_tools])
-            agent = self._build_agent(active_tools)
-        else:
-            active_tools = self._tools
+        active_tools = self._select_tools(input, additional_instructions)
+        if active_tools is self._tools:
             agent = self._agent
             logger.debug("run: using all %d tools (shortlisting disabled)", len(active_tools))
+        else:
+            logger.debug("run: shortlisted to %d tools: %s", len(active_tools), [t.name for t in active_tools])
+            agent = self._build_agent(active_tools)
 
         all_tool_names = [t.name for t in self._tools]
         active_tool_names = [t.name for t in active_tools]
@@ -272,13 +291,7 @@ INITIAL DATA:
         tool_map = {t.name: t for t in active_tools}
 
         # Convert input to LangChain messages
-        lc_messages=[]
-        if isinstance(input, str):
-            lc_messages.append(HumanMessage(content=input))
-        else:
-            if (additional_instructions) and (additional_instructions not in [""," "]):
-                lc_messages.append(self._build_policy_guidance(additional_instructions=additional_instructions))
-            lc_messages.extend(self._messages_to_langchain(input))
+        lc_messages = self._input_messages(input, additional_instructions)
 
         # Inject system message when using server-side handle system
         if self._initial_data_handle is not None:
@@ -304,6 +317,8 @@ INITIAL DATA:
         trajectory = []
 
         tool_call_args = {}  # Map tool_call_id → {name, args}
+        # RETRIEVER=hybrid only: record which retriever ran (base output stays byte-identical)
+        hybrid = getattr(self._shortlister, "_hybrid", None) if self._shortlister else None
 
         if result and "messages" in result:
             for msg in result["messages"]:
@@ -316,6 +331,8 @@ INITIAL DATA:
 
                 if msg_class == "HumanMessage":
                     response_messages.append(Message(role="user", content=msg.content))
+                    if hybrid is not None and not any(e.get("type") == "HumanMessage" for e in trajectory):
+                        trajectory_entry.update(retriever="hybrid", retriever_build_s=hybrid.build_s)
                     trajectory.append(trajectory_entry)
 
                 elif msg_class == "AIMessage":
@@ -366,6 +383,15 @@ INITIAL DATA:
             len(final_content),
         )
 
+        # BASELINE_GROUND_ANSWER=1 (default off): rewrite the final answer with ONE tool-free call that uses
+        # PlanExecuteAgent's grounded prompt, cap and result cutting. Only when there were tool calls.
+        metadata = {}
+        if hybrid is not None:
+            metadata.update(retriever="hybrid", retriever_build_s=hybrid.build_s)
+        if tool_calls and os.environ.get("BASELINE_GROUND_ANSWER", "0").strip().lower() in ("1", "true", "yes", "on"):
+            final_content, metadata["baseline_ground_answer"] = await self._ground_answer(
+                query_preview, tool_calls, final_content, trajectory)
+
         # FALLBACK: If no tool calls captured but final_content looks like a JSON tool call,
         # manually parse and execute it (for models that output tool calls as text)
         if not tool_calls and final_content and self._initial_data_handle is None:
@@ -401,11 +427,34 @@ INITIAL DATA:
             content=final_content,
             tool_calls=tool_calls,
             messages=response_messages,
-            metadata={},
+            metadata=metadata,
             trajectory=trajectory,
             all_tools=all_tool_names,
             shortlisted_tools=active_tool_names,
         )
+
+    async def _ground_answer(self, question: str, tool_calls: List[dict], original: str, trajectory: List[dict]):
+        """Return (answer, status). status: used | empty | error; the original answer is kept unless used."""
+        from agents.plan_execute_agent import (FINAL_MAX_TOKENS, FINAL_SYSTEM_GROUNDED, FINAL_USER_TEMPLATE,
+                                               RESULT_CHARS_DEFAULT, format_tool_results, strip_think)
+        try:
+            result_chars = int(os.environ.get("PLAN_RESULT_CHARS", RESULT_CHARS_DEFAULT))
+        except ValueError:
+            result_chars = RESULT_CHARS_DEFAULT
+        user = FINAL_USER_TEMPLATE.format(question=question, results=format_tool_results(tool_calls, result_chars))
+        try:
+            llm = self._llm.bind(temperature=0, max_tokens=FINAL_MAX_TOKENS)
+            ai = await llm.ainvoke([SystemMessage(content=FINAL_SYSTEM_GROUNDED), HumanMessage(content=user)])
+            answer = strip_think(ai.content)
+        except Exception as e:
+            logger.warning("run: BASELINE_GROUND_ANSWER call failed, keeping original answer: %s", e)
+            return original, "error"
+        if not answer:
+            logger.warning("run: BASELINE_GROUND_ANSWER returned empty, keeping original answer")
+            return original, "empty"
+        trajectory.append({"type": "AIMessage", "content": answer, "tool_calls": [],
+                           "grounded_answer": True, "original_content": original})
+        return answer, "used"
 
     def restart(self):
         """Clear per-query state between queries."""

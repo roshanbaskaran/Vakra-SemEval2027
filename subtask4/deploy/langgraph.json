@@ -1,0 +1,4 @@
+{
+  "dependencies": ["."],
+  "graphs": {"system": "./subtask4/system/studio.py:make_graph"}
+}
