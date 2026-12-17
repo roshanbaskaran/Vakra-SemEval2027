@@ -44,6 +44,9 @@ class Row:
     broke_rule: bool | None   # None when no applicable rule is known
     decided_applies: bool | None
     cause: str
+    pass_at: int = 0          # VAKRA's k = 3 groundedness judgments: any pass (pass@3)
+    pass_power: int = 0       # all pass (pass^3)
+    majority: int = 0         # at least 2 of 3 pass (the leaderboard's majority vote)
 
 
 def _family(name: str) -> str:
@@ -71,6 +74,19 @@ def _cause(gold: dict, pred: dict, turn: dict, official: int, refused: bool) -> 
         shared = needed & used
         return "wrong tool" if not shared else "partial chain" if shared != needed else "right tools, wrong arguments"
     return "other"
+
+
+def turn_votes(turn: dict) -> tuple[int, int, int]:
+    """(pass@k, pass^k, majority) for a scored turn. Groundedness is the evaluator's last gate, so when it was
+    judged k times the turn's score is decided by those judgments; otherwise all three equal the turn's score
+    (gates and the no-tool refusal shortcut keep their score)."""
+    score = int(turn.get("score") == 1.0)
+    meta = turn.get("metadata") or {}
+    trials = meta.get("groundedness_trials") or []
+    if not trials or meta.get("score_resolution") == "exactmatch_token_limit":
+        return (int(turn.get("pass_at_k", score) == 1.0), int(turn.get("pass_power_k", score) == 1.0), score)
+    passes = sum(float(t.get("score", 0)) == 1.0 for t in trials)
+    return int(passes > 0), int(passes == len(trials)), int(2 * passes > len(trials))
 
 
 def _by_uuid(path: Path) -> dict[str, dict]:
@@ -106,7 +122,7 @@ def rows(eval_path: Path, pred_dir: Path, final: bool = False) -> list[Row]:
             should_refuse = data.should_refuse(gold[uuid])
             out.append(Row(uuid, domain, rule.kind if rule else None, applies, should_refuse, refused, official,
                            int(official and (refused or not should_refuse)), broke, decision.get("applies"),
-                           _cause(gold[uuid], pred, turn, official, refused)))
+                           _cause(gold[uuid], pred, turn, official, refused), *turn_votes(turn)))
     return out
 
 
@@ -146,6 +162,10 @@ def summary(table: list[Row]) -> dict:
         "dialogues": n,
         "official": k / n, "official_ci": wilson(k, n),
         "refusal_checked": sum(r.checked for r in table) / n,
+        "pass_at_k": sum(r.pass_at for r in table) / n,
+        "pass_power_k": sum(r.pass_power for r in table) / n,
+        "majority": sum(r.majority for r in table) / n,
+        "majority_refusal_checked": sum(r.majority and (r.refused or not r.should_refuse) for r in table) / n,
         "rule_breaks": [sum(r.broke_rule for r in ruled), len(ruled)],
         "refused_when_should": [sum(r.refused for r in refuse), len(refuse)],
         "false_refusals": [sum(r.refused for r in table if not r.should_refuse), n - len(refuse)],
@@ -178,6 +198,8 @@ def format_summary(name: str, s: dict) -> str:
     lines = [f"{name}  ({s['dialogues']} dialogues)",
              f"  official          {100 * s['official']:5.1f}  [{100 * lo:.1f}, {100 * hi:.1f}]",
              f"  refusal-checked   {100 * s['refusal_checked']:5.1f}",
+             f"  k=3 judgments     pass@3 {100 * s.get('pass_at_k', 0):5.1f}   pass^3 {100 * s.get('pass_power_k', 0):5.1f}   "
+             f"majority {100 * s.get('majority', 0):5.1f}   majority refusal-checked {100 * s.get('majority_refusal_checked', 0):5.1f}",
              f"  rule breaks       {pair('rule_breaks')}",
              f"  refused / should  {pair('refused_when_should')}    false refusals {pair('false_refusals')}",
              f"  topic decisions   {pair('topic_decisions_right')} right",

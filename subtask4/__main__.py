@@ -2,6 +2,7 @@
 
     python -m subtask4 run subtask4/configs/p1.yaml --split dev   run one configuration (--final for the test split)
     python -m subtask4 eval <run_id> --judge local         official evaluator, cached judge
+    python -m subtask4 eval <run_id> --judge local --k3    the same, k = 3 independent groundedness judgments
     python -m subtask4 score <run_id>                      scoreboard of one run
     python -m subtask4 compare <run_a> <run_b>             paired comparison, refusal-checked
     python -m subtask4 labels                              rebuild topic_labels.json from tune gold
@@ -40,6 +41,7 @@ def main() -> None:
         p.add_argument("run_id")
         p.add_argument("--judge", default="local", choices=("local", "groq"))
         p.add_argument("--final", action="store_true")
+        p.add_argument("--k3", action="store_true", help="independent k = 3 groundedness judgments (uncached), eval_<judge>_k3.json")
         if name == "eval":
             p.add_argument("--mcp-config", **mcp)
     p = sub.add_parser("compare")
@@ -61,11 +63,12 @@ def main() -> None:
         print(run(RunConfig.load(config, split=args.split), args.final, args.allow_dirty, args.resume, args.mcp_config))
     elif args.command == "eval":
         from .evaluate import evaluate
-        print(evaluate(args.run_id, args.judge, args.mcp_config, args.final))
+        print(evaluate(args.run_id, args.judge, args.mcp_config, args.final, args.k3))
     elif args.command == "score":
         from .run import OUTPUT
-        table = _run_rows(args.run_id, args.judge, args.final)
-        scoreboard.write(table, OUTPUT / args.run_id / f"score_{args.judge}.json")
+        judge = f"{args.judge}_k3" if args.k3 else args.judge
+        table = _run_rows(args.run_id, judge, args.final)
+        scoreboard.write(table, OUTPUT / args.run_id / f"score_{judge}.json")
         print(scoreboard.format_summary(args.run_id, scoreboard.summary(table)))
     elif args.command == "compare":
         result = scoreboard.compare(_run_rows(args.run_a, args.judge, False), _run_rows(args.run_b, args.judge, False))

@@ -69,3 +69,20 @@ def test_judge_cache_round_trip(tmp_path):
     again = SQLiteCache(tmp_path / "c.sqlite")
     assert again.lookup("p", "judge")[0].text == "score: 1"
     assert again.lookup("p", "other judge") is None
+
+
+def test_turn_votes_from_the_k3_groundedness_judgments():
+    trials = lambda *scores: {"groundedness_trials": [{"score": s, "explanation": ""} for s in scores]}
+    # groundedness judged three times: pass@3, pass^3 and majority come from the votes
+    assert scoreboard.turn_votes({"score": 0.0, "metadata": trials(0.0, 1.0, 1.0)}) == (1, 0, 1)
+    assert scoreboard.turn_votes({"score": 1.0, "metadata": trials(1.0, 0.0, 0.0)}) == (1, 0, 0)
+    assert scoreboard.turn_votes({"score": 1.0, "metadata": trials(1.0, 1.0, 1.0)}) == (1, 1, 1)
+    # a gate or the no-tool refusal shortcut decided the turn: every metric keeps its score
+    assert scoreboard.turn_votes({"score": 0.0, "metadata": {"exactmatch_score": 0.0}}) == (0, 0, 0)
+    assert scoreboard.turn_votes({"score": 1.0, "metadata": {"groundedness_score": 1.0}}) == (1, 1, 1)
+    # the evaluator resolves token-limit judge errors as grounded
+    resolved = {"score": 1.0, "pass_at_k": 1.0, "pass_power_k": 1.0,
+                "metadata": {**trials(0.0, 0.0, 0.0), "score_resolution": "exactmatch_token_limit"}}
+    assert scoreboard.turn_votes(resolved) == (1, 1, 1)
+    # evaluations made before k = 3 still read
+    assert scoreboard.turn_votes({"score": 1.0}) == (1, 1, 1)

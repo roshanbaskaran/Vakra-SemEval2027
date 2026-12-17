@@ -56,8 +56,12 @@ class SQLiteCache(BaseCache):
 
 
 def evaluate(run_id: str, judge_name: str = "local", mcp_config: str = "benchmark/mcp_connection_config.yaml",
-             final: bool = False) -> Path:
-    """Write output/subtask4/<run_id>/eval_<judge>.json and return its path."""
+             final: bool = False, k3: bool = False) -> Path:
+    """Write output/subtask4/<run_id>/eval_<judge>.json and return its path.
+
+    k3: score as VAKRA's current evaluator intends, with the k = 3 groundedness judgments independent: the judge
+    cache is off (it is keyed by prompt, so it would return the first judgment three times) and the result goes
+    to eval_<judge>_k3.json. The default, cached file stays our deterministic single-judgment score."""
     record = load_record(run_id)
     data.check_access(record["domains"], final)
     judge = JUDGES[judge_name]
@@ -71,15 +75,16 @@ def evaluate(run_id: str, judge_name: str = "local", mcp_config: str = "benchmar
     from evaluator.evaluator import CapabilityPolicy, evaluate_capability
     from judge import CorrectnessJudge, ExactMatchJudge, GroundednessJudge
 
-    set_llm_cache(SQLiteCache(OUTPUT / "judge_cache.sqlite"))
+    set_llm_cache(None if k3 else SQLiteCache(OUTPUT / "judge_cache.sqlite"))
     settings = {"backend": "groq", "model_name": judge.model, "end_point": judge.end_point}
     policy = CapabilityPolicy(correctness_judge=CorrectnessJudge(config=settings),
                               groundedness_judge=GroundednessJudge(config=settings),
                               exactmatch_judge=ExactMatchJudge(config=settings))
-    out = OUTPUT / run_id / f"eval_{judge_name}.json"
+    name = f"{judge_name}_k3" if k3 else judge_name
+    out = OUTPUT / run_id / f"eval_{name}.json"
     evaluate_capability(capability_name="capability_multiturn", gt_dir=data.TRAIN / "output",
                         pred_dir=OUTPUT / run_id, out_path=out, registry={"capability_multiturn": policy},
                         mcp_config=load_mcp_config(mcp_config).get(4), selected_domains=set(record["domains"]))
-    record.setdefault("evaluations", {})[judge_name] = {"model": judge.model, "file": out.name}
+    record.setdefault("evaluations", {})[name] = {"model": judge.model, "file": out.name}
     (OUTPUT / run_id / "run.json").write_text(json.dumps(record, indent=1) + "\n")
     return out
